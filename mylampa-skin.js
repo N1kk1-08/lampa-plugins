@@ -1,7 +1,7 @@
-/* MyLampa skin 0.5.1 — optional theme and editable native-menu shortcuts. */
+/* MyLampa skin 0.5.2 — optional theme and editable native-menu shortcuts. */
 (function (global) {
     'use strict';
-    var VERSION = '0.5.1';
+    var VERSION = '0.5.2';
     var COMPONENT = 'mylampa_skin';
     var BUTTONS_KEY = 'mylampa_skin_top_buttons_v1';
     var PREFIX = 'mylampa_skin_';
@@ -1602,9 +1602,57 @@
         if (visualTimer) return;
         visualTimer = setTimeout(function () { visualTimer = null; refreshVisuals(); }, 60);
     }
+    function moveFullButtonRow(item, direction) {
+        if (!setting('enabled', true)) return false;
+        var root = $(item.render(true));
+        var current = root.find('.full-start-new__buttons .selector.focus').first();
+        if (!current.length) return false;
+        var area = current.closest('.full-start-new__buttons');
+        var from = current[0].getBoundingClientRect();
+        var target;
+        var rowGap = Infinity;
+        var columnGap = Infinity;
+        area.find('.selector').each(function () {
+            if (this === current[0] || $(this).closest('.hide,.hidden,[aria-hidden="true"]').length) return;
+            var rect = this.getBoundingClientRect();
+            if (!rect.width || !rect.height || getComputedStyle(this).visibility === 'hidden') return;
+            var gap = direction === 'down' ? rect.top - from.bottom : from.top - rect.bottom;
+            if (gap < -2) return;
+            var column = Math.abs(rect.left + rect.width / 2 - from.left - from.width / 2);
+            if (gap < rowGap - 2 || Math.abs(gap - rowGap) <= 2 && column < columnGap) {
+                target = this;
+                rowGap = gap;
+                columnGap = column;
+            }
+        });
+        if (!target) return false;
+        // Keep the native collection, focus events, remembered button and editor handlers.
+        Lampa.Controller.collectionFocus(target, root);
+        item.last = target;
+        return true;
+    }
+    function installFullButtonNavigation(item) {
+        if (!item || !item.use || !item.render || item.mlsButtonNavigation) return;
+        if (!$(item.render(true)).is('.full-start-new')) return;
+        item.mlsButtonNavigation = true;
+        function wrap(controller) {
+            if (!controller || controller.mlsButtonNavigation) return;
+            controller.mlsButtonNavigation = true;
+            ['up', 'down'].forEach(function (direction) {
+                var original = controller[direction];
+                controller[direction] = function () {
+                    if (!moveFullButtonRow(item, direction) && original) return original.apply(this, arguments);
+                };
+            });
+        }
+        item.use({ onController: wrap });
+        var active = Lampa.Controller.enabled().controller;
+        if (active && active.link === item) wrap(active);
+    }
     function initVisuals() {
         Lampa.Activity.all().forEach(function (entry) {
             var component = entry.activity && entry.activity.component;
+            if (component && component.items) component.items.forEach(installFullButtonNavigation);
             var card = component && component.props && component.props.get && component.props.get('movie');
             if (card && component.render) {
                 var root = $(component.render(true));
@@ -1625,6 +1673,7 @@
         });
         visualObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
         Lampa.Listener.follow('full', function (event) {
+            installFullButtonNavigation(event.item);
             var card = event.data && event.data.movie || event.props && event.props.get && event.props.get('movie') || event.object && event.object.card;
             var root = event.item && event.item.render ? $(event.item.render(true)) : $(event.render || event.body || []);
             root.find('.full-start-new,.full-start').add(root.filter('.full-start-new,.full-start')).each(function () { if (card) this._mlsMovie = card; });
