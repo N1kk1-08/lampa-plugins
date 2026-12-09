@@ -17,6 +17,10 @@
     var REQUEST_TIMEOUT = 20000;
     var ANALYSE_LIMIT = 200;
     var LOAD_IDLE_MS = 700;
+    var SOURCE_FIELDS = ['parser_use', 'parser_torrent_type', 'parser_use_link',
+        'jackett_url', 'jackett_url_two', 'jackett_key', 'jackett_key_two', 'jackett_interview',
+        'prowlarr_url', 'prowlarr_url_two', 'prowlarr_key', 'prowlarr_key_two',
+        'torrserver_use_link', 'torrserver_url', 'torrserver_url_two', 'torrserver_search_type', 'parse_lang'];
     var cache = {};
     var diskCache = null;
     var diskDirty = false;
@@ -37,7 +41,7 @@
     var MESSAGES = {
         uk: {
             settings_menu: 'Мітки релізів: якість та аудіо',
-            settings_source: 'Джерело міток: парсер Lampa (розділ «Парсер»)',
+            settings_source: 'Джерела міток: дані картки та парсер Lampa',
             settings_enabled: 'Показувати мітки релізів',
             settings_quality: 'Показувати якість',
             settings_hdr: 'Показувати HDR / Dolby Vision',
@@ -48,13 +52,14 @@
             badge_audio: 'Знайдено реліз з аудіо {language}',
             badge_audio_quality: 'Знайдено реліз з аудіо {language} та якістю {quality}',
             badge_quality: 'Знайдено реліз у якості {quality}',
+            badge_card_quality: 'Якість у даних картки: {quality}',
             badge_dv: 'Знайдено реліз з Dolby Vision',
             badge_hdr: 'Знайдено реліз з HDR',
             badge_rating: 'Рейтинг TMDB'
         },
         ru: {
             settings_menu: 'Метки релизов',
-            settings_source: 'Источник меток: парсер Lampa (раздел «Парсер»)',
+            settings_source: 'Источники меток: данные карточки и парсер Lampa',
             settings_enabled: 'Показывать метки релизов',
             settings_quality: 'Показывать качество',
             settings_hdr: 'Показывать HDR / Dolby Vision',
@@ -65,13 +70,14 @@
             badge_audio: 'Найден релиз с аудио {language}',
             badge_audio_quality: 'Найден релиз с аудио {language} и качеством {quality}',
             badge_quality: 'Найден релиз в качестве {quality}',
+            badge_card_quality: 'Качество в данных карточки: {quality}',
             badge_dv: 'Найден релиз с Dolby Vision',
             badge_hdr: 'Найден релиз с HDR',
             badge_rating: 'Рейтинг TMDB'
         },
         en: {
             settings_menu: 'Release badges',
-            settings_source: 'Badge source: Lampa parser (Parser settings)',
+            settings_source: 'Badge sources: card data and the Lampa parser',
             settings_enabled: 'Show release badges',
             settings_quality: 'Show quality',
             settings_hdr: 'Show HDR / Dolby Vision',
@@ -82,6 +88,7 @@
             badge_audio: 'Found a release with {language} audio',
             badge_audio_quality: 'Found a {quality} release with {language} audio',
             badge_quality: 'Found a {quality} release',
+            badge_card_quality: 'Quality reported by the card: {quality}',
             badge_dv: 'Found a release with Dolby Vision',
             badge_hdr: 'Found a release with HDR',
             badge_rating: 'TMDB rating'
@@ -131,19 +138,31 @@
         return matched;
     }
 
+    function resolutionFrom(value, metadata) {
+        if (typeof value !== 'number' && typeof value !== 'string') return 0;
+        var text = String(value).toLowerCase().trim();
+        if (/(?:^|[^a-z0-9])(?:2160[pi]|4k|uhd)(?![a-z0-9])/.test(text)) return 2160;
+        if (/(?:^|[^a-z0-9])(?:1440[pi]|qhd|2k)(?![a-z0-9])/.test(text)) return 1440;
+        if (/(?:^|[^a-z0-9])(?:1080[pi]|full[ ._-]?hd|fhd)(?![a-z0-9])/.test(text)) return 1080;
+        if (/(?:^|[^a-z0-9])720[pi](?![a-z0-9])/.test(text)) return 720;
+        var dimensions = /(?:^|[^a-z0-9])\d{3,4}\s*[x×х]\s*(2160|1440|1080|720)(?![a-z0-9])/.exec(text);
+        if (dimensions) return Number(dimensions[1]);
+        if (!metadata) return 0;
+        if (text === 'hd') return 720;
+        return /^(?:2160|1440|1080|720)$/.test(text) ? Number(text) : 0;
+    }
+
     function qualityFrom(item) {
-        var fields = [item.quality, item.resolution, item.Resolution,
-            item.info && item.info.quality, item.Title || item.title];
-        var best = 0;
-        for (var i = 0; i < fields.length; i++) {
-            var value = String(fields[i] == null ? '' : fields[i]);
-            var quality = 0;
-            if (/(?:^|[^0-9])(?:2160|4k|uhd)(?:p|[^0-9a-z]|$)/i.test(value)) quality = 2160;
-            else if (/(?:^|[^0-9])(?:1080|full[ ._-]?hd|fhd)(?:p|i|[^0-9a-z]|$)/i.test(value)) quality = 1080;
-            else if (/(?:^|[^0-9])(?:720|hd)(?:p|[^0-9a-z]|$)/i.test(value)) quality = 720;
-            if (quality > best) best = quality;
-        }
-        return best;
+        var info = item.info || {};
+        var general = item.general || {};
+        return Math.max(resolutionFrom(item.quality, true), resolutionFrom(item.release_quality, true),
+            resolutionFrom(item.resolution, true), resolutionFrom(item.Resolution, true),
+            resolutionFrom(info.quality, true), resolutionFrom(info.resolution, true),
+            resolutionFrom(general.resolution, true), resolutionFrom(item.Title || item.title, false));
+    }
+
+    function cardQuality(movie) {
+        return Math.max(resolutionFrom(movie.quality, true), resolutionFrom(movie.release_quality, true));
     }
 
     function markLanguage(text, found) {
@@ -212,12 +231,12 @@
 
     function videoTypeFrom(item) {
         var title = String(item.Title || item.title || '');
-        var type = String(item.videotype || item.videoType ||
-            (item.info && item.info.videotype) || '');
-        var dolby = item.dolbyVision === true || /dolby[ ._-]?vision|\bdovi\b/i.test(title + ' ' + type) ||
-            /(?:^|[\s.[(])DV(?:$|[\s.\])])/i.test(title);
+        var type = [item.videotype, item.videoType, item.info && item.info.videotype,
+            typeof item.hdr === 'string' ? item.hdr : '', item.general && item.general.hdr].join(' ');
+        var value = title + ' ' + type;
+        var dolby = item.dolbyVision === true || /dolby[ ._-]?vision|\bdovi\b|\bdv\b/i.test(value);
         if (dolby) return 'DV';
-        return item.hdr === true || /\bhdr(?:10\+?|ip)?\b/i.test(title + ' ' + type) ? 'HDR' : '';
+        return item.hdr === true || /\bhdr(?:10\+?)?\b/i.test(value) ? 'HDR' : '';
     }
 
     function analyse(results, movie) {
@@ -243,8 +262,22 @@
         return summary;
     }
 
+    function mergeSummaries(first, second) {
+        if (!first || !second) return first || second;
+        first.quality = Math.max(first.quality, second.quality);
+        ['ua', 'ru', 'en'].forEach(function (lang) {
+            if (second[lang] !== null && (first[lang] === null || second[lang] > first[lang])) {
+                first[lang] = second[lang];
+            }
+        });
+        first.hdr = first.hdr || second.hdr;
+        first.dv = first.dv || second.dv;
+        first.matches += second.matches;
+        return first;
+    }
+
     function qualityLabel(quality) {
-        return quality >= 2160 ? '4K' : quality >= 1080 ? '1080p' : quality >= 720 ? '720p' : '';
+        return quality >= 2160 ? '4K' : quality >= 1440 ? '1440p' : quality >= 1080 ? '1080p' : quality >= 720 ? '720p' : '';
     }
 
     function tmdbRating(movie) {
@@ -252,15 +285,17 @@
         return isFinite(rating) && rating > 0 && rating <= 10 ? rating : 0;
     }
 
-    function summarySignature(summary, movie) {
+    function summarySignature(summary, movie, reportedQuality) {
         if (!summary) {
             var r = tmdbRating(movie);
-            return 'null|' + (r ? r.toFixed(1) : '0') + '|' +
+            return 'null|' + reportedQuality + '|' + (r ? r.toFixed(1) : '0') + '|' +
                 setting('release_badges_enabled', true) + '|' +
+                setting('release_badges_quality', true) + '|' +
                 setting('release_badges_rating', true);
         }
         return [
             summary.quality || 0,
+            reportedQuality,
             summary.ua === null ? 'n' : summary.ua,
             summary.ru === null ? 'n' : summary.ru,
             summary.en === null ? 'n' : summary.en,
@@ -330,11 +365,12 @@
         // Never retain a card, component, or arbitrary nested data in a parser task.
         ['id', 'source', 'title', 'name', 'original_title', 'original_name',
             'release_date', 'first_air_date', 'number_of_seasons', 'original_language',
-            'vote_average'].forEach(function (key) {
+            'vote_average', 'quality', 'release_quality'].forEach(function (key) {
             if (typeof movie[key] === 'string' || typeof movie[key] === 'number') result[key] = movie[key];
         });
         result.title = result.title || result.name || '';
         result.original_title = result.original_title || result.original_name || result.title;
+        if (!result.original_name && movieIdentity(result).series) result.original_name = result.original_title;
         result.genres = Array.isArray(movie.genres) ? movie.genres.slice(0, 20).map(function (genre) {
             return { id: Number(genre && genre.id) || 0, name: String(genre && genre.name || '') };
         }) : [];
@@ -367,19 +403,15 @@
     }
 
     function sourceFingerprint() {
-        var names = ['parser_use', 'parser_torrent_type', 'parser_use_link',
-            'jackett_url', 'jackett_url_two', 'jackett_key', 'jackett_key_two',
-            'prowlarr_url', 'prowlarr_url_two', 'prowlarr_key', 'prowlarr_key_two',
-            'torrserver_use_link', 'torrserver_url', 'torrserver_url_two', 'parse_lang'];
         var hash = 5381;
-        for (var i = 0; i < names.length; i++) {
-            var value = String(field(names[i]));
+        for (var i = 0; i < SOURCE_FIELDS.length; i++) {
+            var value = String(field(SOURCE_FIELDS[i]));
             for (var j = 0; j < value.length; j++) {
                 hash = ((hash << 5) + hash) ^ value.charCodeAt(j);
             }
             hash = ((hash << 5) + hash) ^ 31;
         }
-        return (hash >>> 0).toString(36);
+        return '2:' + (hash >>> 0).toString(36);
     }
 
     function ensureDiskCache() {
@@ -572,8 +604,8 @@
         task.inFlight = false;
         if (taskCurrent(task)) {
             remember(task.key, summary, Date.now() + ttl);
-            if (summary !== null && summary !== undefined) {
-                writeDiskSummary(task.movie, summary, summary.matches ? DISK_TTL : DISK_EMPTY_TTL);
+            if (summary && !task.hadError) {
+                writeDiskSummary(task.movie, summary, summary.quality ? DISK_TTL : DISK_EMPTY_TTL);
             }
         }
         if (pending[task.key] === task) delete pending[task.key];
@@ -613,15 +645,24 @@
             task.inFlight = false;
             if (!taskCurrent(task)) return finishTask(task, null, ERROR_TTL);
             var results = data && data.Results;
-            var summary = Array.isArray(results) ? analyse(results, info) : null;
+            if (Array.isArray(results)) {
+                task.summary = mergeSummaries(task.summary, analyse(results, info));
+            } else task.hadError = true;
+            var summary = task.summary;
             task.index++;
-            if ((!summary || !summary.matches) && task.index < searches.length) {
+            if ((!summary || !summary.quality) && task.index < searches.length) {
+                scheduleScan(0);
                 schedulePump();
-            } else finishTask(task, summary, summary && summary.matches ? CACHE_TTL : summary ? EMPTY_TTL : ERROR_TTL);
+            } else {
+                var ttl = task.hadError ? ERROR_TTL : summary.matches && summary.quality ? CACHE_TTL : EMPTY_TTL;
+                finishTask(task, summary, ttl);
+            }
         }
         try {
             Lampa.Parser.get({ search: searches[task.index], search_one: info.translated,
-                search_two: info.title, movie: task.movie, page: 1 }, receive, function () { receive(null); });
+                search_two: info.title, movie: task.movie, page: 1,
+                // Lampa puts cards without a season count in the movie category.
+                global: info.series && !(task.movie.number_of_seasons > 0) }, receive, function () { receive(null); });
         } catch (e) { receive(null); }
     }
 
@@ -638,7 +679,8 @@
     }
 
     function render(container, summary, movie) {
-        var sig = summarySignature(summary, movie);
+        var reportedQuality = cardQuality(movie);
+        var sig = summarySignature(summary, movie, reportedQuality);
         if (container.__releaseBadgesSig === sig) return;
         container.__releaseBadgesSig = sig;
 
@@ -648,7 +690,9 @@
             if (card) card.classList.remove('release-badges-has-rating', 'release-badges-has-quality');
             return;
         }
-        var showQuality = Boolean(summary && summary.quality && setting('release_badges_quality', true));
+        var parsedQuality = summary && summary.quality || 0;
+        var bestQuality = Math.max(parsedQuality, reportedQuality);
+        var showQuality = Boolean(bestQuality && setting('release_badges_quality', true));
         if (summary) {
             if (summary.ua !== null && setting('release_badges_ua', true)) {
                 var qUa = qualityLabel(summary.ua);
@@ -665,15 +709,16 @@
                 container.appendChild(badge('EN', 'en',
                     label(qEn ? 'badge_audio_quality' : 'badge_audio', { language: 'EN', quality: qEn })));
             }
-            if (showQuality) {
-                var qualityClass = summary.quality >= 2160 ? '4k' : summary.quality >= 1080 ? 'fhd' : 'hd';
-                container.appendChild(badge(qualityLabel(summary.quality), qualityClass,
-                    label('badge_quality', { quality: qualityLabel(summary.quality) })));
-            }
-            if (summary.hdr && setting('release_badges_hdr', true)) {
-                container.appendChild(badge(summary.dv ? 'DV' : 'HDR', 'hdr',
-                    label(summary.dv ? 'badge_dv' : 'badge_hdr')));
-            }
+        }
+        if (showQuality) {
+            var qualityClass = bestQuality >= 2160 ? '4k' : bestQuality >= 1080 ? 'fhd' : 'hd';
+            container.appendChild(badge(qualityLabel(bestQuality), qualityClass,
+                label(parsedQuality === bestQuality ? 'badge_quality' : 'badge_card_quality',
+                    { quality: qualityLabel(bestQuality) })));
+        }
+        if (summary && summary.hdr && setting('release_badges_hdr', true)) {
+            container.appendChild(badge(summary.dv ? 'DV' : 'HDR', 'hdr',
+                label(summary.dv ? 'badge_dv' : 'badge_hdr')));
         }
         var rating = tmdbRating(movie);
         var showRating = Boolean(rating && setting('release_badges_rating', true));
@@ -738,7 +783,9 @@
             var hit = useNetwork ? cachedSummary(movie) : null;
             var container = ensureContainer(host);
             if (full) container.classList.add('release-badges--full');
-            render(container, hit ? hit.summary : null, movie);
+            var partial = useNetwork && activeTask && activeTask.key === key && taskCurrent(activeTask) ?
+                activeTask.summary : null;
+            render(container, hit ? hit.summary : partial, movie);
             if (!useNetwork || hit || wanted[key]) return;
             wanted[key] = true;
             if (activeTask && activeTask.key === key && taskCurrent(activeTask)) return;
@@ -828,7 +875,11 @@
         var root = unwrap(renderElement);
         if (!viewRoot || !movie || !movie.id || !connected(root)) return;
         if (root !== viewRoot && viewRoot.contains && !viewRoot.contains(root)) return;
-        fullMovie = compactMovie(movie);
+        var details = compactMovie(movie);
+        if (fullMovie && diskKey(fullMovie) === diskKey(details) && !cardQuality(details)) {
+            details.release_quality = cardQuality(fullMovie);
+        }
+        fullMovie = details;
         scan();
     }
 
@@ -989,7 +1040,7 @@
                     settingsRefreshTimer = setTimeout(refresh, 400);
                     return;
                 }
-                if (!event || !/^(?:parser_use|parser_torrent_type|parser_use_link|parse_lang|torrserver_use_link|jackett_(?:url|key)(?:_two)?|prowlarr_(?:url|key)(?:_two)?|torrserver_url(?:_two)?)$/.test(event.name)) return;
+                if (!event || SOURCE_FIELDS.indexOf(event.name) === -1) return;
                 sourceVersion++;
                 cache = {};
                 stopView();
