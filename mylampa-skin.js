@@ -1,7 +1,7 @@
-/* MyLampa skin 0.5.2 — optional theme and editable native-menu shortcuts. */
+/* MyLampa skin 0.5.3 — optional theme and editable native-menu shortcuts. */
 (function (global) {
     'use strict';
-    var VERSION = '0.5.2';
+    var VERSION = '0.5.3';
     var COMPONENT = 'mylampa_skin';
     var BUTTONS_KEY = 'mylampa_skin_top_buttons_v1';
     var PREFIX = 'mylampa_skin_';
@@ -65,8 +65,9 @@
         var media = type === 'movie' || type === 'tv' ? type : 'all';
         return source === 'tmdb' ? 'trending/' + media + '/week' : '?sort=top' + (media !== 'all' ? '&cat=' + media : '');
     }
-    function resumeState(card, lastMap, hash, view, watched, timeline) {
-        var series = !!(card.original_name || card.first_air_date || card.number_of_seasons || card.media_type === 'tv');
+    function isSeries(card) { return !!(card.original_name || card.first_air_date || card.number_of_seasons || card.media_type === 'tv'); }
+    function resumeState(card, lastMap, hash, view, watched, timeline, hashCache) {
+        var series = isSeries(card);
         var names = [card.original_title, card.original_name, card.title, card.name].filter(function (name, index, all) { return name && all.indexOf(name) === index; });
         var saved = names.map(function (name) { return (lastMap || {})[hash(name)]; }).filter(function (last) { return last && Number(last.episode) > 0 && isFinite(Number(last.episode)); });
         var state = { series: series, season: 0, episode: 0, name: '', hash: '', percent: 0, time: 0, duration: 0, updated: 0 };
@@ -85,7 +86,14 @@
                 best = { hash: key, season: season, episode: episode, name: name || '', percent: road.percent, time: road.time, duration: road.duration, updated: updated };
             }
         }
-        function episodeHash(season, episode, name) { return hash([season, season > 10 ? ':' : '', episode, name].join('')); }
+        function computeHash(season, episode, name) { return hash([season, season > 10 ? ':' : '', episode, name].join('')); }
+        // Probing a series takes hundreds of hashes; they depend only on the name and numbers, so keep them.
+        function episodeHash(season, episode, name) {
+            if (!hashCache) return computeHash(season, episode, name);
+            var seasons = hashCache[name] || (hashCache[name] = Object.create(null));
+            var episodes = seasons[season] || (seasons[season] = Object.create(null));
+            return episodes[episode] || (episodes[episode] = computeHash(season, episode, name));
+        }
         if (!series) {
             names.forEach(function (name) { consider(hash(name), 0, 0, ''); });
         } else {
@@ -380,6 +388,11 @@
     var headerPeekTimer;
     var currentHeaderActivity;
     var layoutEnabled;
+    // Writing a root variable, even with the same value, can restyle the whole page.
+    function setRootVariable(name, value) {
+        var style = document.documentElement.style;
+        if (style.getPropertyValue(name) !== value) style.setProperty(name, value);
+    }
     function applyCardSize() {
         if (!ready) return;
         // Keep the responsive native interface size; the multiplier belongs only to catalog cards.
@@ -391,8 +404,8 @@
         var enabled = setting('enabled', true);
         var changed = layoutEnabled !== enabled || rootStyle.getPropertyValue('--mls-native-size') !== nativeSize + 'px' || rootStyle.getPropertyValue('--mls-card-scale') !== String(scale);
         layoutEnabled = enabled;
-        rootStyle.setProperty('--mls-native-size', nativeSize + 'px');
-        rootStyle.setProperty('--mls-card-scale', String(scale));
+        setRootVariable('--mls-native-size', nativeSize + 'px');
+        setRootVariable('--mls-card-scale', String(scale));
         rootStyle.removeProperty('--mls-scale');
         if (changed && Lampa.Layer && Lampa.Layer.update) Lampa.Layer.update();
         resizeHeader();
@@ -400,11 +413,10 @@
     function resizeHeader() {
         if (!ready || !setting('enabled', true)) return;
         var head = Lampa.Head.render()[0];
-        var rootStyle = document.documentElement.style;
-        if (head) rootStyle.setProperty('--mls-head-height', Math.ceil(head.getBoundingClientRect().height) + 'px');
+        if (head) setRootVariable('--mls-head-height', Math.ceil(head.getBoundingClientRect().height) + 'px');
         var navigation = document.querySelector('.navigation-bar');
         var bottomHeight = navigation && !document.body.classList.contains('orientation--landscape') ? navigation.getBoundingClientRect().height : 0;
-        rootStyle.setProperty('--mls-card-height', Math.max(0, global.innerHeight - bottomHeight) + 'px');
+        setRootVariable('--mls-card-height', Math.max(0, global.innerHeight - bottomHeight) + 'px');
     }
     function floatingCardHeader() {
         var activity = Lampa.Activity.active();
@@ -415,7 +427,8 @@
         if (!ready) return;
         var floating = floatingCardHeader();
         var activity = Lampa.Activity.active();
-        if (activity !== currentHeaderActivity || !floating) {
+        var activityChanged = activity !== currentHeaderActivity;
+        if (activityChanged || !floating) {
             clearTimeout(headerPeekTimer);
             headerPeek = false;
             currentHeaderActivity = activity;
@@ -429,7 +442,8 @@
         var component = activity && activity.activity && activity.activity.component;
         if (floating && component && component.scroll && component.scroll.render) $(component.scroll.render(true)).attr('data-mls-card-scroll', 'true');
         if (changed && Lampa.Layer && Lampa.Layer.update) Lampa.Layer.update();
-        resizeHeader();
+        // This runs on every remote key. ResizeObserver already reports header changes, so measure only when needed.
+        if (changed || activityChanged || headerTouchMode || !global.ResizeObserver) resizeHeader();
     }
     function peekCardHeader() {
         if (!floatingCardHeader()) return;
@@ -604,6 +618,7 @@
         body.toggleClass('mls-torrent-colors', enabled && setting('torrent_colors', true));
         var lightweight = setting('lightweight', false);
         body.toggleClass('mls-lightweight', enabled && lightweight);
+        body.toggleClass('mls-tv', enabled && !!(Lampa.Platform && Lampa.Platform.tv && Lampa.Platform.tv()));
         var themeKey = setting('theme', 'cinema');
         var theme = themes[themeKey] || themes.cinema;
         body.attr('data-mls-theme', themes[themeKey] ? themeKey : 'cinema');
@@ -644,7 +659,6 @@
         var iconBrightness = parseInt(focusText.slice(1, 3), 16) * .299 + parseInt(focusText.slice(3, 5), 16) * .587 + parseInt(focusText.slice(5, 7), 16) * .114;
         body.attr('data-mls-card-focus', cardShadows[cardFocus] ? cardFocus : theme.card);
         body.attr('data-mls-menu-focus', menuShadows[menuFocus] ? menuFocus : theme.menu);
-        var rootStyle = document.documentElement.style;
         var variables = {
             '--mls-accent': accent, '--mls-accent-text': accentText, '--mls-card-color': cardColor,
             '--mls-card-shadow': cardShadows[cardFocus] || cardShadows[theme.card],
@@ -655,14 +669,15 @@
             '--mls-base': theme.base, '--mls-backdrop': theme.backdrop,
             '--mls-panel': colorTint(theme.panel, alpha), '--mls-panel-solid': theme.panel,
             '--mls-window-panel': colorTint(theme.panel, Math.max(alpha, .94)), '--mls-menu-panel': colorTint(theme.panel, Math.max(alpha, .92)),
-            '--mls-blur': blur + 'px', '--mls-line': colorTint(accent, themeKey === 'oled' ? .22 : .18),
-            '--mls-image-opacity': String(lightweight ? 0 : theme.image), '--mls-focus-scale': String(lightweight ? 1 : theme.lift),
+            // blur(0) and scale(1) look like nothing but still cost the GPU an extra layer.
+            '--mls-backdrop-filter': blur ? 'blur(' + blur + 'px)' : 'none', '--mls-line': colorTint(accent, themeKey === 'oled' ? .22 : .18),
+            '--mls-image-opacity': String(lightweight ? 0 : theme.image), '--mls-focus-transform': lightweight || theme.lift === 1 ? 'none' : 'scale(' + theme.lift + ')',
             '--mls-shade-start': colorTint(theme.base, theme.shade), '--mls-shade-middle': colorTint(theme.base, .62),
             '--mls-overlay': '.65',
             '--mls-torrent-glow-size': glow ? (glow >= .7 ? '1.6em' : '1em') : '0px',
             '--mls-play-shadow': glow ? '0 .3em 1.2em ' + colorTint(accent, glow) : 'none'
         };
-        Object.keys(variables).forEach(function (name) { if (rootStyle.getPropertyValue(name) !== variables[name]) rootStyle.setProperty(name, variables[name]); });
+        Object.keys(variables).forEach(function (name) { setRootVariable(name, variables[name]); });
         renderNavigation();
         applyCardSize();
         syncCardHeader();
@@ -849,19 +864,20 @@
     var homeInstances = [];
     var featuredCache = {};
     var homeSyncTimer;
+    var homeSyncPending = false;
     var playSvg = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>';
     var bookmarkSvg = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-6-4-6 4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>';
     function primarySource() { return Lampa.Storage.field('source') || 'tmdb'; }
     function movieTitle(card) { return card.title || card.name || card.original_title || card.original_name || 'Без назви'; }
-    function movieImage(card, wide) {
-        if (wide && card.backdrop_path) return Lampa.Api.img(card.backdrop_path, 'w1280');
+    function movieImage(card, wide, size) {
+        if (wide && card.backdrop_path) return Lampa.Api.img(card.backdrop_path, size || 'w1280');
         var direct = wide ? card.cover || card.background || card.img : card.poster || card.img;
         if (direct) return direct;
         if (card.poster_path) return Lampa.Api.img(card.poster_path, 'w500');
         return card.poster || card.img || '';
     }
-    function imageInto(element, card, wide) {
-        var url = movieImage(card, wide);
+    function imageInto(element, card, wide, size) {
+        var url = movieImage(card, wide, size);
         element.on('error', function () {
             var fallback = movieImage(card, false);
             if (fallback && element.attr('src') !== fallback) element.attr('src', fallback);
@@ -877,20 +893,30 @@
     function isContinueRow(data) {
         return data && (data.mls_continue || data.title === Lampa.Lang.translate('title_continue') || data.title === Lampa.Lang.translate('title_watched'));
     }
+    var resumeHashes = Object.create(null);
     function getResume(card) {
         var filename = Lampa.Timeline.filename ? Lampa.Timeline.filename() : 'file_view';
-        return resumeState(card, Lampa.Storage.get('online_watched_last', {}), Lampa.Utils.hash, Lampa.Timeline.view, Lampa.Timeline.watched, Lampa.Storage.get(filename, {}));
+        return resumeState(card, Lampa.Storage.get('online_watched_last', {}), Lampa.Utils.hash, Lampa.Timeline.view, Lampa.Timeline.watched, Lampa.Storage.get(filename, {}), resumeHashes);
     }
     function continueCards() {
         var history = Lampa.Favorite.get({ type: 'history' }) || [];
         var hidden = hiddenResume();
         var finished = (Lampa.Favorite.get({ type: 'viewed' }) || []).concat(Lampa.Favorite.get({ type: 'thrown' }) || []);
-        return history.filter(function (card) {
-            if (hidden.indexOf(cardIdentity(card)) >= 0) return false;
-            if (finished.some(function (other) { return other.id === card.id && other.source === card.source; })) return false;
-            var progress = getResume(card);
-            return progress.series || progress.percent > 0 && progress.percent < 95;
-        }).slice(0, 20).map(function (card) { return copy(card); });
+        var result = [];
+        // Stop at the visible limit. A series is always kept, so only films need their progress here.
+        for (var i = 0; i < history.length && result.length < 20; i++) {
+            var card = history[i];
+            if (hidden.indexOf(cardIdentity(card)) >= 0 || isFinished(finished, card)) continue;
+            if (!isSeries(card)) {
+                var progress = getResume(card);
+                if (!(progress.percent > 0 && progress.percent < 95)) continue;
+            }
+            result.push(copy(card));
+        }
+        return result;
+    }
+    function isFinished(finished, card) {
+        return finished.some(function (other) { return other.id === card.id && other.source === card.source; });
     }
     function drawResumeCard(instance, card) {
         var root = $(instance.render(true));
@@ -899,16 +925,23 @@
         var view = root.find('.card__view');
         var cover = $('<img class="mls-resume-cover" alt="" />');
         cover.attr('loading', 'lazy').attr('decoding', 'async');
-        imageInto(cover, card, true);
+        // A card is under 700px wide; the banner's w1280 image takes 2.7 times more memory to decode.
+        imageInto(cover, card, true, 'w780');
+        var labels = '';
         var overlay = $('<div class="mls-resume-overlay"><div class="mls-resume-play"></div><div class="mls-resume-text"><div class="mls-resume-title"></div><div class="mls-resume-episode"></div></div><div class="mls-resume-time"></div></div>');
         overlay.find('.mls-resume-play').html(playSvg);
         overlay.find('.mls-resume-title').text(movieTitle(card));
         view.append(cover, overlay);
         function update() {
             var state = getResume(card);
-            overlay.find('.mls-resume-episode').text(state.episode ? 'S' + state.season + ' E' + state.episode + (state.name ? ' — ' + state.name : '') : state.series ? 'Продовжити серіал' : 'Продовжити фільм');
             var remaining = remainingTime(state);
-            overlay.find('.mls-resume-time').text(remaining !== null ? 'Залишилося ' + (remaining > 0 && remaining < 60 ? '< 1 хв' : minuteLabel(remaining)) : state.duration ? minuteLabel(state.time) + ' / ' + minuteLabel(state.duration) : state.percent ? Math.round(state.percent) + '% переглянуто' : '');
+            var episode = state.episode ? 'S' + state.season + ' E' + state.episode + (state.name ? ' — ' + state.name : '') : state.series ? 'Продовжити серіал' : 'Продовжити фільм';
+            var time = remaining !== null ? 'Залишилося ' + (remaining > 0 && remaining < 60 ? '< 1 хв' : minuteLabel(remaining)) : state.duration ? minuteLabel(state.time) + ' / ' + minuteLabel(state.duration) : state.percent ? Math.round(state.percent) + '% переглянуто' : '';
+            if (labels !== episode + '|' + time) {
+                labels = episode + '|' + time;
+                overlay.find('.mls-resume-episode').text(episode);
+                overlay.find('.mls-resume-time').text(time);
+            }
             var line = view.find('.mls-resume-progress');
             if (!line.length || String(line.attr('data-hash') || '') !== String(state.hash || '')) {
                 line.remove();
@@ -1106,6 +1139,7 @@
             var active = Lampa.Activity.active();
             var ownerActive = row.owner && active && active.activity && active.activity.component === row.owner;
             if (seconds > 0 && ownerActive && !document.hidden && !row.layoutHidden) row.timer = setInterval(function () {
+                if (playerVisible()) return;
                 var bounds = html[0].getBoundingClientRect();
                 if (!row.dead && !document.hidden && !row.touchGesture && row.cards.length > 1 && !html.find('.focus').length && !document.querySelector('body.settings--open,body.selectbox--open,body.menu--open') && bounds.bottom > 0 && bounds.top < innerHeight) row.show(row.index + 1);
             }, seconds * 1000);
@@ -1332,9 +1366,18 @@
             }
         });
     }
+    // The built-in player covers the home page and saves timecodes while a video is playing.
+    function playerVisible() {
+        var player = Lampa.Player;
+        if (!player || !player.opened || !player.render || !player.opened()) return false;
+        var node = $(player.render())[0];
+        return !!node && document.body.contains(node);
+    }
     function scheduleHomeSync() {
         clearTimeout(homeSyncTimer);
         homeSyncTimer = setTimeout(function () {
+            homeSyncPending = playerVisible();
+            if (homeSyncPending) return;
             homeInstances.slice().forEach(function (component) {
                 var state = component.mlsHome;
                 if (!state || !state.resume || component.mlsDead) return;
@@ -1402,13 +1445,17 @@
     }
     // Older skin versions included their replacement SVG in Lampa's saved priority hash.
     // Reconstruct that hash on a detached clone; the live icon is never changed.
+    var settledPriority = '';
     function migrateButtonPriority() {
         var prior = String(Lampa.Storage.get('full_btn_priority', '') || '');
-        if (!prior) return;
+        if (!prior || prior === settledPriority) return;
         $('.full-start__button').each(function () {
+            var checked = prior + this.outerHTML;
+            if (this._mlsPriorityChecked === checked) return;
+            this._mlsPriorityChecked = checked;
             var button = $(this);
             var nativeHash = String(buttonHash(button));
-            if (prior === nativeHash) return false;
+            if (prior === nativeHash) { settledPriority = prior; return false; }
             var clone = button.clone();
             var icon = clone.find('svg').first();
             var kind = legacyActionKind(clone);
@@ -1501,7 +1548,10 @@
         $('.full-start-new__details,.full-start__tags,.full-start-new__tags').each(function () {
             var area = $(this);
             var root = area.closest('.full-start-new,.full-start')[0];
-            compactDuration(area, root && root._mlsMovie);
+            var movie = root && root._mlsMovie;
+            var context = setting('enabled', true) + ':' + releaseDuration(movie).minutes + ':';
+            if (this._mlsMetadata === context + this.innerHTML) return;
+            compactDuration(area, movie);
             area.find('div').filter(function () { return this.children.length > 0; }).attr('data-mls-info-wrap', 'true');
             area.find('[data-mls-info-chip]').filter(function () { return this.children.length > 0; }).removeAttr('data-mls-info-chip data-mls-tone');
             area.find('span,div,a').filter(function () {
@@ -1512,6 +1562,7 @@
                 tone(node, infoTone(node.text()));
             });
             layoutMetadata(area);
+            this._mlsMetadata = context + this.innerHTML;
         });
     }
     function readTorrent(node) {
@@ -1541,9 +1592,12 @@
     function styleTrackers() {
         if (!setting('enabled', true)) {
             $('.mls-uk-tracker').each(function () { var parent = this.parentNode; parent.replaceChild(document.createTextNode(this.textContent), this); parent.normalize(); });
+            $('.torrent-item__tracker').each(function () { this._mlsTrackerText = null; });
             return;
         }
         $('.torrent-item__tracker').each(function () {
+            if (this._mlsTrackerText === this.textContent) return;
+            this._mlsTrackerText = this.textContent;
             var walker = document.createTreeWalker(this, 4), nodes = [], node;
             while ((node = walker.nextNode())) if (!$(node.parentNode).closest('.mls-uk-tracker').length) nodes.push(node);
             nodes.forEach(function (text) {
@@ -1662,9 +1716,10 @@
 
         var relevant = '.full-start-new,.full-start,.torrent-item,.torrent-file,.torrent-serial';
         visualObserver = new MutationObserver(function (mutations) {
+            if (visualTimer) return;
             for (var i = 0; i < mutations.length; i++) {
                 var target = mutations[i].target.nodeType === 1 ? mutations[i].target : mutations[i].target.parentElement;
-                if (target && $(target).closest(relevant).length) { scheduleVisuals(); return; }
+                if (target && target.closest(relevant)) { scheduleVisuals(); return; }
                 for (var j = 0; j < mutations[i].addedNodes.length; j++) {
                     var node = mutations[i].addedNodes[j];
                     if (node.nodeType === 1 && (node.matches(relevant) || node.querySelector(relevant))) { scheduleVisuals(); return; }
@@ -1697,6 +1752,7 @@
             }
         });
         if (Lampa.Player && Lampa.Player.listener) Lampa.Player.listener.follow('destroy', function () {
+            if (homeSyncPending) scheduleHomeSync();
             if (playingTorrent) { delete playingTorrent[0]._mlsDownloadSpeedMbps; styleTorrent(playingTorrent); playingTorrent = null; }
         });
         refreshVisuals();
@@ -1837,9 +1893,9 @@
             'body.mls-enabled .mls-resume-row .card{width:30em!important;max-width:calc(100vw - var(--mls-rail) - 3em);margin-right:.7em}body.mls-enabled .mls-resume-card .card__view{height:7em;padding:0!important;margin-bottom:0;position:relative;background:#162234;border:1px solid #28384b}',
             'body.mls-enabled .mls-resume-card>:not(.card__view),body.mls-enabled .mls-resume-card .card__img,body.mls-enabled .mls-resume-card>.card__title,body.mls-enabled .mls-resume-card>.card__age,body.mls-enabled .mls-resume-card .card-watched,body.mls-enabled .mls-resume-card .card__icons{display:none!important}',
             '.mls-resume-cover,.mls-resume-overlay,.mls-resume-progress{display:none}body.mls-enabled .mls-resume-cover{display:block;position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:var(--mls-radius)}',
-            'body.mls-enabled .mls-resume-overlay{display:flex;position:absolute;inset:0;align-items:flex-end;padding:1.3em .75em 1em;gap:.6em;background:linear-gradient(0deg,rgba(6,13,23,.96),rgba(6,13,23,.12) 100%);border-radius:var(--mls-radius);z-index:1}',
+            'body.mls-enabled .mls-resume-overlay{display:flex;position:absolute;inset:0;align-items:flex-end;padding:1.3em .75em 1em;gap:.6em;border-radius:var(--mls-radius);z-index:1}',
             'body.mls-enabled .mls-resume-card .card__type{left:auto;right:.45em;top:.35em;font-size:.5em;padding:.35em .45em;height:auto;width:auto;border-radius:.2em}body.mls-enabled .mls-resume-card .card__vote{display:none!important}', '.mls-resume-play{border-radius:50%;width:1.55em;height:1.55em;background:#f4f7fb;color:#111b2b;display:flex;align-items:center;justify-content:center;flex-shrink:0}.mls-resume-play svg{width:1.1em;height:1.1em}',
-            '.mls-resume-text{min-width:0;flex:1}.mls-resume-title{font-size:.9em;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.mls-resume-episode{font-size:.65em;color:#d2dbe9;margin-top:.25em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.mls-resume-time{font-size:.62em;color:#e0e7f2;white-space:nowrap;padding-bottom:.1em}',
+            '.mls-resume-text{min-width:0;flex:1}.mls-resume-title{font-size:.9em;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.mls-resume-episode{font-size:.65em;margin-top:.25em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.mls-resume-time{font-size:.62em;white-space:nowrap;padding-bottom:.1em}',
             'body.mls-enabled .mls-resume-progress{display:block!important;position:absolute;bottom:.45em;left:.6em;right:.6em;height:.18em;background:#334157;border-radius:1em;z-index:3;margin:0!important}body.mls-enabled .mls-resume-progress>div{height:100%;background:var(--mls-accent);border-radius:1em}',
             'body.mls-enabled .mls-resume-row .card__view>.release-badges{top:.35em!important;left:.45em;right:.4em;flex-direction:row;flex-wrap:wrap;gap:.15em}body.mls-enabled .mls-resume-row .release-badges__badge{font-size:.5em;padding:.3em .4em}',
             'body.mls-enabled .mls-resume-empty{padding:.6em 1.5em 1.4em}.mls-resume-empty h2{font-size:1.15em;margin:0 0 .6em;font-weight:600}.mls-resume-empty-body{display:flex;align-items:center;gap:1em;padding:1em 1.1em;background:linear-gradient(110deg,#18263c,#101927);border:1px solid #29394e;border-radius:var(--mls-radius)}.mls-resume-empty-body strong{font-size:.85em}.mls-resume-empty-body p{font-size:.65em;color:#aab9cc;margin:.3em 0 0}.mls-resume-empty-icon{color:var(--mls-accent);width:2.2em;height:2.2em}.mls-resume-empty-icon svg{width:100%;height:100%}.mls-resume-catalog{margin-left:auto;white-space:nowrap}',
@@ -1860,11 +1916,11 @@
             // Keep Lampa's native menu controller and logo handler; only hide the idle rail.
             'body.mls-enabled.mls-hidden-sidebar{--mls-rail:0em}body.mls-enabled.mls-hidden-sidebar .wrap__left{width:0!important;border-right:0;pointer-events:none;visibility:hidden!important;transform:translate3d(calc(0px - var(--mls-expanded)),0,0)!important}body.mls-enabled.mls-hidden-sidebar .wrap__left>.scroll{width:var(--mls-expanded)!important}body.mls-enabled.mls-hidden-sidebar .head__logo-icon{cursor:pointer}',
             'body.mls-enabled.mls-hidden-sidebar.menu--open .wrap__left{pointer-events:auto;visibility:visible!important;transform:none!important}body.mls-enabled.mls-hidden-sidebar.menu--open .wrap__left>.scroll{border-right:1px solid var(--mls-line)}',
-            'body.mls-enabled{background:var(--mls-backdrop)!important}body.mls-enabled .background{opacity:var(--mls-image-opacity)!important}body.mls-enabled .head{background:var(--mls-panel)!important;border-color:var(--mls-line);backdrop-filter:blur(var(--mls-blur));-webkit-backdrop-filter:blur(var(--mls-blur))}',
-            'body.mls-enabled .wrap__left{background:transparent!important;border-color:var(--mls-line)}body.mls-enabled .wrap__left>.scroll{background:var(--mls-panel)!important;backdrop-filter:blur(var(--mls-blur));-webkit-backdrop-filter:blur(var(--mls-blur))}',
-            'body.mls-enabled .settings,body.mls-enabled .selectbox,body.mls-enabled .modal{background:rgba(0,0,0,var(--mls-overlay))!important}body.mls-enabled .settings__content,body.mls-enabled .settings-input__content,body.mls-enabled .selectbox__content,body.mls-enabled .modal__content{background:var(--mls-panel)!important;border:1px solid var(--mls-line);border-radius:var(--mls-panel-radius)!important;backdrop-filter:blur(var(--mls-blur));-webkit-backdrop-filter:blur(var(--mls-blur));box-shadow:0 .6em 2em rgba(0,0,0,.35)}',
+            'body.mls-enabled{background:var(--mls-backdrop)!important}body.mls-enabled .background{opacity:var(--mls-image-opacity)!important}body.mls-enabled .head{background:var(--mls-panel)!important;border-color:var(--mls-line);backdrop-filter:var(--mls-backdrop-filter);-webkit-backdrop-filter:var(--mls-backdrop-filter)}',
+            'body.mls-enabled .wrap__left{background:transparent!important;border-color:var(--mls-line)}body.mls-enabled .wrap__left>.scroll{background:var(--mls-panel)!important;backdrop-filter:var(--mls-backdrop-filter);-webkit-backdrop-filter:var(--mls-backdrop-filter)}',
+            'body.mls-enabled .settings,body.mls-enabled .selectbox,body.mls-enabled .modal{background:rgba(0,0,0,var(--mls-overlay))!important}body.mls-enabled .settings__content,body.mls-enabled .settings-input__content,body.mls-enabled .selectbox__content,body.mls-enabled .modal__content{background:var(--mls-panel)!important;border:1px solid var(--mls-line);border-radius:var(--mls-panel-radius)!important;backdrop-filter:var(--mls-backdrop-filter);-webkit-backdrop-filter:var(--mls-backdrop-filter);box-shadow:0 .6em 2em rgba(0,0,0,.35)}',
             'body.mls-enabled .menu__item,body.mls-enabled .settings-folder,body.mls-enabled .settings-param,body.mls-enabled .selectbox-item,body.mls-enabled .full-start__button,body.mls-enabled .simple-button,body.mls-enabled .mls-top-button,body.mls-enabled .head__action,body.mls-enabled .mls-hero-button{border-radius:var(--mls-button-radius)!important;transition:box-shadow .16s ease}body.mls-enabled .settings-folder.focus{background:var(--mls-menu-bg)!important;color:var(--mls-menu-text)!important;box-shadow:var(--mls-menu-shadow)!important}',
-            'body.mls-enabled .card__view{transition:transform .16s ease,box-shadow .16s ease}body.mls-enabled .card.focus .card__view,body.mls-enabled .card.hover .card__view{transform:scale(var(--mls-focus-scale))}',
+            'body.mls-enabled .card__view{transition:transform .16s ease,box-shadow .16s ease}body.mls-enabled .card.focus .card__view,body.mls-enabled .card.hover .card__view{transform:var(--mls-focus-transform)}',
             'body.mls-enabled .mls-hero{background:var(--mls-base)}body.mls-enabled .mls-hero-shade{background:linear-gradient(90deg,var(--mls-base) 0%,var(--mls-shade-start) 22%,var(--mls-shade-middle) 45%,transparent 78%),linear-gradient(0deg,var(--mls-base),transparent 48%)}body.mls-enabled .mls-hero-play{color:var(--mls-accent-text);box-shadow:var(--mls-play-shadow)}',
             'body.mls-enabled .mls-resume-card .card__view,body.mls-enabled .torrent-item{background:var(--mls-panel);border-color:var(--mls-line)}body.mls-enabled .mls-resume-empty-body{background:var(--mls-panel);border-color:var(--mls-line)}body.mls-enabled .menu__split{background:var(--mls-line)}',
             '@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){body.mls-enabled .head,body.mls-enabled .wrap__left>.scroll,body.mls-enabled .settings__content,body.mls-enabled .selectbox__content,body.mls-enabled .modal__content{background:var(--mls-panel-solid)!important}}',
@@ -1892,15 +1948,27 @@
             'body.mls-enabled .full-start-new__head,body.mls-enabled .full-start-new__description,body.mls-enabled .full-start-new__tagline,body.mls-enabled .full-start__description{color:var(--mls-ink);opacity:1;text-shadow:0 1px 3px #000}',
             'body.mls-enabled .full-descr__text,body.mls-enabled .full-descr__info-body,body.mls-enabled .full-review__text{color:var(--mls-ink);opacity:1;text-shadow:0 1px 3px #000}body.mls-enabled .full-descr__info-name,body.mls-enabled .full-review__footer{color:var(--mls-muted);opacity:1;text-shadow:0 1px 3px #000}',
             'body.mls-enabled .full-start__button:not(.focus):not(.hover),body.mls-enabled .simple-button:not(.focus){background:var(--mls-window-panel)!important;color:var(--mls-ink)}body.mls-enabled .mls-hero-content{background:linear-gradient(90deg,rgba(6,11,19,.83),rgba(6,11,19,.72) 80%,transparent);border-radius:var(--mls-panel-radius)}body.mls-enabled .mls-hero-pagination{background:rgba(6,11,19,.9);border-radius:1.5em;padding:.25em .5em}body.mls-enabled .mls-hero-description,body.mls-enabled .mls-hero-meta,body.mls-enabled .mls-hero-eyebrow{color:#e1e8f4}',
-            'body.mls-enabled .mls-resume-overlay{background:linear-gradient(0deg,rgba(6,13,23,.98),rgba(6,13,23,.72));color:#f3f6fd}.mls-resume-time{max-width:9em;white-space:normal;text-align:right;line-height:1.3}',
+            'body.mls-enabled .mls-resume-overlay{color:#fff}.mls-resume-title,.mls-resume-episode,.mls-resume-time{text-shadow:0 0 2px #000,0 1px 3px #000,0 0 .6em rgba(0,0,0,.85)}.mls-resume-time{max-width:9em;white-space:normal;text-align:right;line-height:1.3}',
             '.mls-theme-previews{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1em;padding:.6em}.mls-theme-preview{min-width:0;padding:.6em;border:2px solid transparent;border-radius:.7em;background:var(--mls-panel-solid);color:#f3f6fd;cursor:pointer}.mls-theme-preview.focus{border-color:var(--mls-accent);box-shadow:0 0 0 2px #fff}.mls-theme-preview strong{display:block;margin:.65em 0 .3em}.mls-preview-apply{font-size:.75em;line-height:1.3;color:#c5cfdf}.mls-preview-scene{background:var(--preview-base);padding:.7em;border-radius:var(--preview-radius);border:1px solid #ffffff35;min-height:7.5em}.mls-preview-menu{display:flex;gap:.5em;flex-wrap:wrap;background:var(--preview-panel);padding:.3em;border-radius:var(--preview-radius);font-size:.55em;color:#fff}.mls-preview-menu span:first-child{background:var(--preview-focus);color:var(--preview-ink);padding:.2em .4em;border-radius:var(--preview-radius)}.mls-preview-posters{display:flex;gap:.6em;margin:.9em .2em .2em}.mls-preview-posters i{display:block;flex:1;aspect-ratio:2/3;background:linear-gradient(140deg,#44566e,#15202f);border-radius:var(--preview-radius)}.mls-preview-posters i:first-child{border:2px solid var(--preview-accent);box-shadow:var(--preview-glow)}.mls-preview-posters i:nth-child(2){background:linear-gradient(140deg,#704856,#231724)}.mls-preview-posters i:nth-child(3){background:linear-gradient(140deg,#497062,#142923)}@media(max-width:900px){.mls-theme-previews{grid-template-columns:repeat(2,minmax(0,1fr));gap:.7em}}',
+            // Animating a wide shadow repaints the card on every frame. On a TV the focus appears at once.
+            'body.mls-enabled.mls-tv .card__view{transition:transform .16s ease}body.mls-enabled.mls-tv .menu__item,body.mls-enabled.mls-tv .settings-folder,body.mls-enabled.mls-tv .settings-param,body.mls-enabled.mls-tv .selectbox-item,body.mls-enabled.mls-tv .simple-button,body.mls-enabled.mls-tv .mls-top-button,body.mls-enabled.mls-tv .head__action,body.mls-enabled.mls-tv .mls-hero-button{transition:none}',
             // Keep a visible focus outline in the lightweight mode; only expensive decorative effects are removed.
             // Button editors may reveal actions via animation fill/end events. Keep that lifecycle intact.
             'body.mls-enabled.mls-lightweight .head,body.mls-enabled.mls-lightweight .wrap__left>.scroll,body.mls-enabled.mls-lightweight .settings__content,body.mls-enabled.mls-lightweight .selectbox__content,body.mls-enabled.mls-lightweight .modal__content{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}body.mls-enabled.mls-lightweight .card__view,body.mls-enabled.mls-lightweight .head,body.mls-enabled.mls-lightweight .menu__item,body.mls-enabled.mls-lightweight .settings-param,body.mls-enabled.mls-lightweight .selectbox-item,body.mls-enabled.mls-lightweight .mls-top-button,body.mls-enabled.mls-lightweight .mls-hero-button{transition:none!important;animation:none!important}body.mls-enabled.mls-lightweight .full-start__button{transition:none!important}body.mls-enabled.mls-lightweight .card.focus .card__view,body.mls-enabled.mls-lightweight .card.hover .card__view{transform:none!important}body.mls-enabled.mls-lightweight .mls-preview-posters i{box-shadow:none!important}'
         ].join('\n');
         document.head.appendChild(style);
     }
+    // Watch only the side menu. The whole page is watched just until the menu appears.
+    var observedMenu;
+    function observeMenu() {
+        var root = document.querySelector('.menu') || document.body;
+        if (!menuObserver || root === observedMenu) return;
+        menuObserver.disconnect();
+        observedMenu = root;
+        menuObserver.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-action', 'data-component', 'href'] });
+    }
     function scheduleMenuSync() {
+        observeMenu();
         clearTimeout(syncTimer);
         syncTimer = setTimeout(renderNavigation, 60);
     }
@@ -1931,7 +1999,7 @@
                 }
             }
         });
-        menuObserver.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-action', 'data-component', 'href'] });
+        observeMenu();
         global.addEventListener('resize', resizeHeader);
         if (global.ResizeObserver) new ResizeObserver(resizeHeader).observe(Lampa.Head.render()[0]);
         Lampa.Storage.listener.follow('change', function (event) {
