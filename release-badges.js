@@ -8,6 +8,7 @@
     var DISK_CACHE_KEY = 'release_badges_disk_v1';
     var DISK_MAX = 300;
     var DISK_TTL = 24 * 60 * 60 * 1000;
+    var DISK_SETTLED_TTL = 7 * 24 * 60 * 60 * 1000;
     var DISK_EMPTY_TTL = 30 * 60 * 1000;
     var DISK_SAVE_DELAY = 10000;
     var MAX_QUEUE = 12;
@@ -17,10 +18,13 @@
     var REQUEST_TIMEOUT = 20000;
     var ANALYSE_LIMIT = 200;
     var LOAD_IDLE_MS = 700;
+    var SCAN_SETTLE_MS = 180;
+    var SCAN_MAX_DEFER_MS = 1000;
     var SOURCE_FIELDS = ['parser_use', 'parser_torrent_type', 'parser_use_link',
         'jackett_url', 'jackett_url_two', 'jackett_key', 'jackett_key_two', 'jackett_interview',
         'prowlarr_url', 'prowlarr_url_two', 'prowlarr_key', 'prowlarr_key_two',
         'torrserver_use_link', 'torrserver_url', 'torrserver_url_two', 'torrserver_search_type', 'parse_lang'];
+    var OPTION_NAMES = ['enabled', 'quality', 'hdr', 'ua', 'ru', 'en', 'rating'];
     var cache = {};
     var diskCache = null;
     var diskDirty = false;
@@ -38,6 +42,8 @@
     var fullMovie = null;
     var scanTimer = null;
     var lastActivity = 0;
+    var inputActive = false;
+    var scanDeferredSince = 0;
     var MESSAGES = {
         uk: {
             settings_menu: 'Мітки релізів: якість та аудіо',
@@ -165,12 +171,18 @@
         return Math.max(resolutionFrom(movie.quality, true), resolutionFrom(movie.release_quality, true));
     }
 
+    // Compiled once: this runs several times for every parser result.
+    var LANGUAGE_PATTERNS = {
+        ua: /[^a-zа-яіїєґ](?:ua|uk|ukr|ukrainian|українськ[а-яіїєґ]*|украинск[а-яіїєґ]*|укр)[^a-zа-яіїєґ]/,
+        ru: /[^a-zа-яіїєґ](?:ru|rus|russian|русск[а-яіїєґ]*|російськ[а-яіїєґ]*|рус)[^a-zа-яіїєґ]/,
+        en: /[^a-zа-яіїєґ](?:en|eng|english|английск[а-яіїєґ]*|англійськ[а-яіїєґ]*|англ)[^a-zа-яіїєґ]/
+    };
+
     function markLanguage(text, found) {
         var value = ' ' + String(text || '').toLowerCase() + ' ';
-        var boundary = '[^a-zа-яіїєґ]';
-        if (new RegExp(boundary + '(?:ua|uk|ukr|ukrainian|українськ[а-яіїєґ]*|украинск[а-яіїєґ]*|укр)' + boundary, 'i').test(value)) found.ua = true;
-        if (new RegExp(boundary + '(?:ru|rus|russian|русск[а-яіїєґ]*|російськ[а-яіїєґ]*|рус)' + boundary, 'i').test(value)) found.ru = true;
-        if (new RegExp(boundary + '(?:en|eng|english|английск[а-яіїєґ]*|англійськ[а-яіїєґ]*|англ)' + boundary, 'i').test(value)) found.en = true;
+        if (!found.ua && LANGUAGE_PATTERNS.ua.test(value)) found.ua = true;
+        if (!found.ru && LANGUAGE_PATTERNS.ru.test(value)) found.ru = true;
+        if (!found.en && LANGUAGE_PATTERNS.en.test(value)) found.en = true;
     }
 
     function readAudio(value, found, depth) {
@@ -239,6 +251,14 @@
         return item.hdr === true || /\bhdr(?:10\+?)?\b/i.test(value) ? 'HDR' : '';
     }
 
+    // Cinema recordings are often tagged 1080p, which would promise a quality they do not have.
+    function isCamRip(item) {
+        var title = String(item.Title || item.title || '');
+        if (/(?:^|[^a-z0-9])(?:cam-?rip|hd-?cam|tele-?sync|hd-?ts|ts-?rip|tele-?cine|hd-?tc)(?![a-z0-9])/i.test(title)) return true;
+        return /(?:^|[^A-Za-z0-9])(?:TS|CAM)(?![A-Za-z0-9])/.test(title) &&
+            !/web-?dl|web-?rip|bd-?rip|blu-?ray|remux|hdtv|dvb|iptv|sat-?rip|dvd/i.test(title);
+    }
+
     function analyse(results, movie) {
         var summary = { quality: 0, ua: null, ru: null, en: null,
             hdr: false, dv: false, matches: 0 };
@@ -248,6 +268,7 @@
         for (var i = 0; i < len; i++) {
             var item = list[i];
             if (!item || !matchesTitle(item.Title || item.title, movie)) continue;
+            if (isCamRip(item)) continue;
             var quality = qualityFrom(item);
             var langs = languagesFrom(item);
             var videoType = videoTypeFrom(item);
@@ -286,29 +307,13 @@
     }
 
     function summarySignature(summary, movie, reportedQuality) {
-        if (!summary) {
-            var r = tmdbRating(movie);
-            return 'null|' + reportedQuality + '|' + (r ? r.toFixed(1) : '0') + '|' +
-                setting('release_badges_enabled', true) + '|' +
-                setting('release_badges_quality', true) + '|' +
-                setting('release_badges_rating', true);
-        }
+        var rating = tmdbRating(movie);
         return [
-            summary.quality || 0,
+            options().signature,
             reportedQuality,
-            summary.ua === null ? 'n' : summary.ua,
-            summary.ru === null ? 'n' : summary.ru,
-            summary.en === null ? 'n' : summary.en,
-            summary.hdr ? 1 : 0,
-            summary.dv ? 1 : 0,
-            tmdbRating(movie) ? tmdbRating(movie).toFixed(1) : '0',
-            setting('release_badges_enabled', true),
-            setting('release_badges_quality', true),
-            setting('release_badges_hdr', true),
-            setting('release_badges_ua', true),
-            setting('release_badges_ru', true),
-            setting('release_badges_en', true),
-            setting('release_badges_rating', true)
+            rating ? rating.toFixed(1) : '0',
+            summary ? [summary.quality, summary.ua, summary.ru, summary.en,
+                summary.hdr ? 1 : 0, summary.dv ? 1 : 0].join('/') : 'null'
         ].join('|');
     }
 
@@ -340,7 +345,20 @@
     }
 
     function label(key, values) {
-        return localizedText(key, currentLanguage(), values);
+        return localizedText(key, options().language, values);
+    }
+
+    // One snapshot per scan replaces hundreds of storage reads on a full screen of cards.
+    var settingsSnapshot = null;
+    function options() {
+        if (settingsSnapshot) return settingsSnapshot;
+        var next = { ready: sourceReady(), language: currentLanguage() };
+        OPTION_NAMES.forEach(function (name) { next[name] = setting('release_badges_' + name, true); });
+        next.signature = OPTION_NAMES.map(function (name) { return next[name] ? 1 : 0; }).join('') + next.language;
+        next.search = next.enabled && next.ready &&
+            (next.quality || next.hdr || next.ua || next.ru || next.en);
+        settingsSnapshot = next;
+        return next;
     }
 
     function sourceReady() {
@@ -526,7 +544,8 @@
 
     function markActivity() {
         lastActivity = Date.now();
-        scheduleScan(180);
+        inputActive = true;
+        scheduleScan(SCAN_SETTLE_MS);
         schedulePump();
     }
 
@@ -538,7 +557,7 @@
 
     function cachedSummary(movie) {
         var key = cacheKey(movie);
-        if (!sourceReady()) return null;
+        if (!options().ready) return null;
         var hit = cache[key];
         if (hit && hit.expires > Date.now()) return hit;
         if (hit) delete cache[key];
@@ -551,10 +570,7 @@
     }
 
     function networkEnabled() {
-        return connected(viewRoot) && !document.hidden && setting('release_badges_enabled', true) &&
-            sourceReady() && ['quality', 'hdr', 'ua', 'ru', 'en'].some(function (name) {
-                return setting('release_badges_' + name, true);
-            });
+        return !document.hidden && options().search && connected(viewRoot);
     }
 
     function taskCurrent(task) {
@@ -598,6 +614,15 @@
         request(activeTask);
     }
 
+    function diskLifetime(summary, movie) {
+        if (!summary.quality) return DISK_EMPTY_TTL;
+        // A 4K film from an earlier year has nothing left to upgrade to, so spare the parser.
+        var info = movieIdentity(movie);
+        var settled = !info.series && summary.quality >= 2160 && info.year &&
+            Number(info.year) < new Date().getFullYear() - 1;
+        return settled ? DISK_SETTLED_TTL : DISK_TTL;
+    }
+
     function finishTask(task, summary, ttl) {
         if (task.timer) clearTimeout(task.timer);
         task.timer = null;
@@ -605,7 +630,7 @@
         if (taskCurrent(task)) {
             remember(task.key, summary, Date.now() + ttl);
             if (summary && !task.hadError) {
-                writeDiskSummary(task.movie, summary, summary.quality ? DISK_TTL : DISK_EMPTY_TTL);
+                writeDiskSummary(task.movie, summary, diskLifetime(summary, task.movie));
             }
         }
         if (pending[task.key] === task) delete pending[task.key];
@@ -679,6 +704,7 @@
     }
 
     function render(container, summary, movie) {
+        var shown = options();
         var reportedQuality = cardQuality(movie);
         var sig = summarySignature(summary, movie, reportedQuality);
         if (container.__releaseBadgesSig === sig) return;
@@ -686,25 +712,25 @@
 
         empty(container);
         var card = container.closest && container.closest('.card');
-        if (!setting('release_badges_enabled', true)) {
+        if (!shown.enabled) {
             if (card) card.classList.remove('release-badges-has-rating', 'release-badges-has-quality');
             return;
         }
         var parsedQuality = summary && summary.quality || 0;
         var bestQuality = Math.max(parsedQuality, reportedQuality);
-        var showQuality = Boolean(bestQuality && setting('release_badges_quality', true));
+        var showQuality = Boolean(bestQuality && shown.quality);
         if (summary) {
-            if (summary.ua !== null && setting('release_badges_ua', true)) {
+            if (summary.ua !== null && shown.ua) {
                 var qUa = qualityLabel(summary.ua);
                 container.appendChild(badge('UA', 'ua',
                     label(qUa ? 'badge_audio_quality' : 'badge_audio', { language: 'UA', quality: qUa })));
             }
-            if (summary.ru !== null && setting('release_badges_ru', true)) {
+            if (summary.ru !== null && shown.ru) {
                 var qRu = qualityLabel(summary.ru);
                 container.appendChild(badge('RU', 'ru',
                     label(qRu ? 'badge_audio_quality' : 'badge_audio', { language: 'RU', quality: qRu })));
             }
-            if (summary.en !== null && setting('release_badges_en', true)) {
+            if (summary.en !== null && shown.en) {
                 var qEn = qualityLabel(summary.en);
                 container.appendChild(badge('EN', 'en',
                     label(qEn ? 'badge_audio_quality' : 'badge_audio', { language: 'EN', quality: qEn })));
@@ -716,12 +742,12 @@
                 label(parsedQuality === bestQuality ? 'badge_quality' : 'badge_card_quality',
                     { quality: qualityLabel(bestQuality) })));
         }
-        if (summary && summary.hdr && setting('release_badges_hdr', true)) {
+        if (summary && summary.hdr && shown.hdr) {
             container.appendChild(badge(summary.dv ? 'DV' : 'HDR', 'hdr',
                 label(summary.dv ? 'badge_dv' : 'badge_hdr')));
         }
         var rating = tmdbRating(movie);
-        var showRating = Boolean(rating && setting('release_badges_rating', true));
+        var showRating = Boolean(rating && shown.rating);
         if (showRating) {
             container.appendChild(badge('★ ' + rating.toFixed(1), 'rating', label('badge_rating')));
         }
@@ -747,7 +773,8 @@
         if (!container) {
             container = document.createElement('div');
             container.className = 'release-badges';
-            if (window.getComputedStyle && window.getComputedStyle(host).position === 'static') {
+            // .card__view is always positioned by Lampa; reading styles here forces a reflow.
+            if (!host.classList.contains('card__view') && window.getComputedStyle && window.getComputedStyle(host).position === 'static') {
                 host.style.position = 'relative';
             }
             host.appendChild(container);
@@ -772,7 +799,9 @@
     function scan() {
         clearTimeout(scanTimer);
         scanTimer = null;
-        if (!viewRoot || document.hidden || !setting('release_badges_enabled', true)) return;
+        scanDeferredSince = 0;
+        settingsSnapshot = null;
+        if (!viewRoot || document.hidden || !options().enabled) return;
         if (!connected(viewRoot)) return stopView();
         var candidates = [];
         var wanted = {};
@@ -801,14 +830,17 @@
             if (poster && connected(poster)) consider(fullMovie, poster, true);
         }
         var cards = viewRoot.querySelectorAll ? viewRoot.querySelectorAll('.card') : [];
-        // Focus gets the first free queue slot; all other visible cards refill the bounded queue.
-        for (var pass = 0; pass < 2; pass++) {
-            for (var i = 0; i < cards.length; i++) {
-                var card = cards[i];
-                var focused = card.classList && card.classList.contains('focus');
-                if ((pass === 0) !== Boolean(focused) || !visible(card)) continue;
-                consider(getMovie(card), hostForCard(card), false);
-            }
+        // Measure every card first and only then touch the DOM: mixing the two makes
+        // the TV recalculate the layout once per card.
+        var shownCards = [];
+        for (var i = 0; i < cards.length; i++) {
+            if (!visible(cards[i])) continue;
+            // Focus gets the first free queue slot; other visible cards refill the bounded queue.
+            if (cards[i].classList && cards[i].classList.contains('focus')) shownCards.unshift(cards[i]);
+            else shownCards.push(cards[i]);
+        }
+        for (var c = 0; c < shownCards.length; c++) {
+            consider(getMovie(shownCards[c]), hostForCard(shownCards[c]), false);
         }
         if (activeTask && (!wanted[activeTask.key] || !taskCurrent(activeTask))) {
             activeTask.obsolete = true;
@@ -821,10 +853,26 @@
         schedulePump();
     }
 
+    function runScheduledScan() {
+        scanTimer = null;
+        var now = Date.now();
+        var wait = lastActivity + SCAN_SETTLE_MS - now;
+        // While the remote button is held, leave the frame budget to Lampa's own scrolling.
+        if (wait > 0 && inputActive) {
+            if (!scanDeferredSince) scanDeferredSince = now;
+            if (now - scanDeferredSince < SCAN_MAX_DEFER_MS) {
+                scanTimer = setTimeout(runScheduledScan, wait);
+                return;
+            }
+        }
+        inputActive = false;
+        scan();
+    }
+
     function scheduleScan(delay) {
-        if (!viewRoot || document.hidden || !setting('release_badges_enabled', true)) return;
+        if (!viewRoot || document.hidden) return;
         if (scanTimer !== null) return;
-        scanTimer = setTimeout(scan, delay == null ? 16 : delay);
+        scanTimer = setTimeout(runScheduledScan, delay == null ? 16 : delay);
     }
 
     function unwrap(element) {
@@ -889,6 +937,7 @@
     }
 
     function refresh() {
+        settingsSnapshot = null;
         stopView();
         var containers = document.querySelectorAll('.release-badges');
         for (var i = 0; i < containers.length; i++) {
@@ -962,11 +1011,16 @@
         var style = document.createElement('style');
         style.id = 'release-badges-style';
         style.textContent = [
-            '.release-badges{position:absolute;left:-.2em;top:1.4em;z-index:25;display:flex;flex-direction:column;align-items:flex-start;gap:.2em;pointer-events:none}',
+            // The bottom edge makes a long stack wrap into a second column on low posters
+            // and keeps it clear of Lampa's bookmark marker.
+            '.release-badges{position:absolute;left:-.2em;top:1.4em;bottom:2.2em;z-index:25;display:flex;flex-flow:column wrap;align-items:flex-start;align-content:flex-start;gap:.2em;pointer-events:none}',
             '.hero-banner .release-badges{left:1.2em;top:1.5em;gap:.3em}',
             'body:not(.ifx-type-badges) .card.card--tv .card__view > .release-badges{top:3.2em}',
             '.release-badges--full{left:.5em;top:.8em;gap:.3em}',
-            '.release-badges__badge{display:inline-flex;align-items:center;justify-content:center;align-self:flex-start;padding:.32em .48em;border:1px solid rgba(255,255,255,.16);border-radius:.32em;color:#fff;font-size:.78em;font-weight:800;line-height:1;letter-spacing:.03em;white-space:nowrap;box-shadow:0 1px 5px rgba(0,0,0,.35)}',
+            // Lampa puts its own TV / ADULT label on the full page poster too.
+            'body:not(.ifx-type-badges) .card--tv > .release-badges--full,.card--adult > .release-badges--full{top:3.2em}',
+            '@media screen and (max-width:480px){body:not(.ifx-type-badges) .card--tv > .release-badges--full,.card--adult > .release-badges--full{left:1.4em;top:5.6em}}',
+            '.release-badges__badge{display:inline-flex;align-items:center;justify-content:center;align-self:flex-start;padding:.32em .48em;border:1px solid rgba(255,255,255,.16);border-radius:.32em;color:#fff;font-size:.78em;font-weight:800;line-height:1;letter-spacing:.03em;white-space:nowrap}',
             '.release-badges__badge--ua{background:linear-gradient(135deg,#1565c0,#42a5f5);border-color:rgba(66,165,245,.4)}',
             '.release-badges__badge--ru{background:linear-gradient(135deg,#8e244d,#d75a74);border-color:rgba(215,90,116,.4)}',
             '.release-badges__badge--en{background:linear-gradient(135deg,#37474f,#78909c);border-color:rgba(120,144,156,.4)}',
@@ -1031,6 +1085,7 @@
         }
         if (Lampa.Storage.listener && Lampa.Storage.listener.follow) {
             Lampa.Storage.listener.follow('change', function (event) {
+                settingsSnapshot = null;
                 if (event && /^release_badges_(?:enabled|quality|hdr|ua|ru|en|rating)$/.test(event.name)) {
                     refresh();
                     return;
