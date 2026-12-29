@@ -489,8 +489,9 @@
         },
         isEpisode: function (movie) {
             if (!movie) return false;
+            // Some online sources omit the episode number, so the series card decides too.
             return !!(movie.episode || movie.episode_number ||
-                ((movie.season_number || movie.season) && (movie.episode_number || movie.episode)));
+                movie.original_name || movie.number_of_seasons || movie.first_air_date);
         },
         yearOf: function (movie) {
             if (!movie) return 0;
@@ -1436,7 +1437,7 @@
             try {
                 var video = null;
                 if (Lampa.PlayerVideo && typeof Lampa.PlayerVideo.video === 'function') video = Lampa.PlayerVideo.video();
-                if (!video) video = document.querySelector('.player video') || document.querySelector('video');
+                if (!video) video = document.querySelector('.player video');
                 if (!video) return null;
                 var time = Number(video.currentTime);
                 var duration = Number(video.duration);
@@ -1479,6 +1480,18 @@
         _lastSessionSaveAt: 0,
         videoHooked: false,
 
+        _ignored: false,
+
+        // Trailers and TV channels are not views of the last opened card.
+        checkSource: function (data) {
+            if (!data || !data.url) return this._ignored;
+            var ignored = !!(data.iptv || data.tv || data.youtube ||
+                /^(?:https?:)?\/\/(?:[\w-]+\.)*(?:youtube(?:-nocookie)?\.com|youtu\.be)\//i.test(String(data.url)));
+            if (ignored && this.sessionHadPlay) this.endSession('switch');
+            this._ignored = ignored;
+            return ignored;
+        },
+
         init: function () {
             if (this.initialized) return;
             this.initialized = true;
@@ -1491,6 +1504,7 @@
                     var _play = Lampa.Player.play.bind(Lampa.Player);
                     Lampa.Player.play = function (data) {
                         try {
+                            if (self.checkSource(data)) return _play(data);
                             var movie = self.resolveMovieFromPlay(data);
                             if (!movie) {
                                 try { movie = Current.getMovie(); } catch (e0) {}
@@ -1570,6 +1584,7 @@
                         self.hookVideoElement();
                     });
                     Lampa.Player.listener.follow('external', function (e) {
+                        if (self.checkSource(e)) return;
                         self.sessionIsInternal = false;
                         self.sessionIsExternal = true;
                         self.onPlayerStart(e);
@@ -1786,6 +1801,7 @@
         },
 
         onPlayerStart: function (e, internal) {
+            if (this.checkSource(e)) return;
             var movie = this.resolveMovieFromPlay(e) || this.currentMovie || Current.getMovie();
             if (!movie) return;
             Media.remember(movie);
@@ -1817,6 +1833,7 @@
         // VLC/MX з online-балансера (Makhno/Bandera): Lampa.Android.openPlayer
         onAndroidOpenPlayer: function (data) {
             data = data || {};
+            if (this.checkSource(data)) return false;
             var movie = this.resolveMovieFromPlay(data) || this.currentMovie || null;
             if (!movie) {
                 try { movie = Current.getMovie(); } catch (e0) {}
@@ -2082,7 +2099,7 @@
         },
 
         beginSession: function (movie, newLaunch) {
-            if (!Settings.collecting()) return;
+            if (!Settings.collecting() || this._ignored) return;
             movie = movie || this.currentMovie;
             if (!movie) return;
             if (newLaunch && this.sessionHadPlay) this.endSession('switch');
@@ -2182,7 +2199,7 @@
         },
 
         resumeSession: function () {
-            if (!Settings.collecting()) return;
+            if (!Settings.collecting() || this._ignored) return;
             if (this._sessionCommitted) return;
             if (!this.sessionMovie && this.currentMovie) this.sessionMovie = this.currentMovie;
             if (!this.sessionMovie) return;
@@ -2417,6 +2434,10 @@
 
             var tNow = this.readTimelineTime(movie);
             if (this.sessionLastTl > tNow) tNow = this.sessionLastTl;
+            // Rewatching from an earlier point: the old saved position is no longer a limit.
+            var rewound = this.sessionLastTl > 0 && this.sessionLastTl < seed - 5;
+            if (rewound) { tNow = this.sessionLastTl; seed = 0; }
+            var reported = this.sessionLastTl > 0;
             var tlDuration = this._lastTimelineDuration || 0;
             try {
                 if ((!tlDuration || tlDuration < 30) && movie.timeline) {
@@ -2495,13 +2516,15 @@
                     if (dur > 60 && sec >= dur * 0.65) done = true;
                     if (runtimeSec >= 240 && sec >= runtimeSec * 0.65) done = true;
                     // серія ~18+ хв wall — у «Переглянуто» (timeline міг мовчати)
-                    if (isEp && sec >= 18 * 60) done = true;
-                    if (!isEp && sec >= 40 * 60) done = true;
+                    // Only a guess: a position reported by the player is more reliable.
+                    var known = reported && dur > 60;
+                    if (!known && isEp && sec >= 18 * 60) done = true;
+                    if (!known && !isEp && sec >= 40 * 60) done = true;
                 }
-                if (!done && isEp && completedSec >= 22 * 60) done = true;
+                if (!done && !(reported && dur > 60) && isEp && completedSec >= 22 * 60) done = true;
                 try {
                     var pct = 0;
-                    if (movie.timeline && Number.isFinite(Number(movie.timeline.percent))) {
+                    if (!rewound && movie.timeline && Number.isFinite(Number(movie.timeline.percent))) {
                         pct = Number(movie.timeline.percent);
                     }
                     if (!pct && tNow > 0 && dur > 60) pct = (tNow / dur) * 100;
@@ -2522,7 +2545,7 @@
                 if (Lampa.PlayerVideo && typeof Lampa.PlayerVideo.video === 'function') {
                     video = Lampa.PlayerVideo.video();
                 }
-                if (!video) video = document.querySelector('.player video') || document.querySelector('video');
+                if (!video) video = document.querySelector('.player video');
                 if (!video) return;
                 video._stats_clock_serial = self._sessionSerial;
                 if (video._stats_clock_hooked) return;
@@ -2540,13 +2563,18 @@
         },
 
         watchdog: function () {
-            if (!Settings.collecting()) return;
+            if (!Settings.collecting()) {
+                // Time after collection is switched off must not be added later.
+                if (this.sessionHadPlay) this.finishSession(true);
+                return;
+            }
+            if (this._ignored) return;
             try {
                 var video = null;
                 if (Lampa.PlayerVideo && typeof Lampa.PlayerVideo.video === 'function') {
                     video = Lampa.PlayerVideo.video();
                 }
-                if (!video) video = document.querySelector('.player video') || document.querySelector('video');
+                if (!video) video = document.querySelector('.player video');
 
                 if (video && !video.paused && !video.ended) {
                     // внутрішній плеєр грає — гарантовано стартуємо сесію
