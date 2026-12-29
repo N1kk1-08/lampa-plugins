@@ -2,7 +2,7 @@
     'use strict';
 
     if (window.lampa_ukrainian_stats && window.lampa_ukrainian_stats.initialized) return;
-    window.lampa_ukrainian_stats = { initialized: true, version: '0.99.8' };
+    window.lampa_ukrainian_stats = { initialized: true, version: '0.99.9' };
 
     var TRANSLATIONS = {
         uk: {
@@ -1322,20 +1322,22 @@
             return Math.floor(sec / 60) + ' ' + LANG.minutes;
         },
         topGenre: function () {
-            var best = null, bestSec = -1, total = 0;
-            Object.keys(this.data.genres).forEach(function (name) {
-                if (isGarbageGenre(name)) return;
-                var s = StatsDB.data.genres[name].seconds || 0;
-                total += s;
-                if (s > bestSec) { bestSec = s; best = name; }
-            });
-            if (!best || total <= 0) return { name: LANG.no_genre, percent: 0 };
-            return { name: best, percent: Math.round((bestSec / total) * 100) };
+            var list = this.genreList(), total = 0;
+            list.forEach(function (g) { total += g.seconds; });
+            if (!list.length || total <= 0) return { name: LANG.no_genre, percent: 0 };
+            return { name: list[0].name, percent: Math.round((list[0].seconds / total) * 100) };
         },
         genreList: function () {
-            return Object.keys(this.data.genres)
-                .filter(function (name) { return !isGarbageGenre(name); })
-                .map(function (name) { return { name: name, seconds: StatsDB.data.genres[name].seconds || 0 }; })
+            // The same genre may be stored under names from different interface languages.
+            var merged = {};
+            Object.keys(this.data.genres).forEach(function (name) {
+                if (isGarbageGenre(name)) return;
+                var label = I18n.genreName(name);
+                if (!Object.prototype.hasOwnProperty.call(merged, label)) merged[label] = 0;
+                merged[label] += StatsDB.data.genres[name].seconds || 0;
+            });
+            return Object.keys(merged)
+                .map(function (label) { return { name: label, seconds: merged[label] }; })
                 .sort(function (a, b) { return b.seconds - a.seconds; });
         },
         yearBuckets: function () {
@@ -2616,8 +2618,10 @@
         try {
             Lampa.Controller.add('content', {
                 toggle: function () {
+                    // Return to the last focused block after a menu, a dialog or another page.
+                    var last = scroll._stv_last;
                     Lampa.Controller.collectionSet(scroll.render());
-                    Lampa.Controller.collectionFocus(false, scroll.render());
+                    Lampa.Controller.collectionFocus(last && document.body.contains(last) ? last : false, scroll.render());
                 },
                 left: function () {
                     if (Navigator.canmove('left')) Navigator.move('left');
@@ -2643,6 +2647,7 @@
 
     function bindFocusScroll(html, scroll) {
         html.find('.selector').on('hover:focus focus hover:enter', function () {
+            scroll._stv_last = this;
             try { scroll.update($(this), true); } catch (e) {}
         });
     }
@@ -2743,7 +2748,7 @@
             body.append(posters);
             body.append($('<div class="stv-open-watched"></div>').text(LANG.open_watched + ' →'));
             c.append(body);
-            c.on('hover:enter click', function () {
+            c.on('hover:enter', function () {
                 try {
                     Lampa.Activity.push({
                         url: 'stats_watched',
@@ -2761,7 +2766,7 @@
             var c = $('<div class="stv-card selector stv-card-genre"></div>');
             c.append($('<div class="stv-card-label"></div>').text(LANG.fav_genre));
             var body = $('<div class="stv-card-body stv-genre-body"></div>');
-            body.append($('<div class="stv-genre-name"></div>').text(I18n.genreName(g.name)));
+            body.append($('<div class="stv-genre-name"></div>').text(g.name));
             body.append($('<div class="stv-genre-pct"></div>').text(g.percent + '%'));
             body.append($('<div class="stv-genre-context"></div>').text(LANG.genre_share));
             c.append(body);
@@ -2809,7 +2814,7 @@
                         } catch (e) {}
                     });
 
-                    item.on('hover:enter click', function () { openActorPage(a); });
+                    item.on('hover:enter', function () { openActorPage(a); });
                     row.append(item);
                 });
             }
@@ -2827,12 +2832,14 @@
             var period = periods[0] || 'legacy';
             function renderMonths() {
                 months.empty();
+                // Only a long list of months needs a full row on narrow (TV) screens.
+                months.toggleClass('stv-panel-months--wide', StatsDB.monthList(period).length > 6);
                 months.append($('<div class="stv-section-title"></div>').text(LANG.records + (period !== 'legacy' ? ' · ' + period : '')));
                 if (period === 'legacy') months.append($('<div class="stv-muted"></div>').text(LANG.legacy_months));
                 months.append(monthBars(period));
             }
             renderMonths();
-            months.on('hover:enter click', function () {
+            months.on('hover:enter', function () {
                 if (periods.length < 2 || !Lampa.Select) return;
                 function restore() { try { Lampa.Controller.toggle('content'); } catch (e) {} }
                 Lampa.Select.show({ title: LANG.month_period, items: periods.map(function (p) {
@@ -2846,7 +2853,7 @@
             years.append(yearBars());
             row.append(years);
 
-            var genres = $('<div class="stv-panel selector"></div>');
+            var genres = $('<div class="stv-panel stv-panel-genres selector"></div>');
             genres.append($('<div class="stv-section-title"></div>').text(LANG.genres_dist));
             genres.append(genreBars());
             row.append(genres);
@@ -2898,17 +2905,18 @@
         }
 
         function genreBars() {
-            var list = StatsDB.genreList().slice(0, 6);
+            var all = StatsDB.genreList();
+            var list = all.slice(0, 6);
             var box = $('<div class="stv-genres"></div>');
             if (!list.length) { box.append('<div class="stv-muted">—</div>'); return box; }
             var total = 0;
-            list.forEach(function (g) { total += g.seconds; });
+            all.forEach(function (g) { total += g.seconds; });
             if (total <= 0) total = 1;
             list.forEach(function (g, i) {
                 var p = (g.seconds / total) * 100;
                 var row = $('<div class="stv-genre-row"></div>');
                 var label = $('<div class="stv-genre-row-label"></div>');
-                label.append($('<span></span>').text(I18n.genreName(g.name)));
+                label.append($('<span></span>').text(g.name));
                 label.append($('<span class="stv-genre-row-value"></span>').text(Math.round(p) + '%'));
                 row.append(label);
                 row.append($('<div class="stv-genre-track"></div>').append(
@@ -2922,7 +2930,7 @@
         function resetBtn(root) {
             var b = $('<div class="stv-reset selector">' + LANG.reset + '</div>');
 
-            b.on('hover:enter click', function () {
+            b.on('hover:enter', function () {
                 if (Lampa.Select && typeof Lampa.Select.show === 'function') {
                     Lampa.Select.show({
                         title: LANG.reset_confirm,
@@ -3110,7 +3118,7 @@
         selector: '.menu .menu__list',
         createItem: function () {
             var item = $('<li class="menu__item selector" data-action="' + CONFIG.menu_action + '"><div class="menu__ico"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 20V10"/><path d="M12 20V4"/><path d="M6 20V14"/></svg></div><div class="menu__text">' + LANG.menu_title + '</div></li>');
-            item.on('hover:enter click', function () {
+            item.on('hover:enter', function () {
                 try { $('body').removeClass('menu--open'); } catch (e) {}
                 Lampa.Activity.push({ url: 'stats', title: LANG.menu_title, component: CONFIG.activity, page: 1 });
             });
@@ -3181,8 +3189,8 @@
         ".stv-actor-meta{font-size:11px;line-height:1.4;color:var(--stv-muted);font-variant-numeric:tabular-nums;margin-top:auto;}",
         ".stv-bottom{display:grid;grid-template-columns:1.25fr .95fr 1fr;gap:16px;margin-bottom:26px;}",
         ".stv-panel{min-width:0;padding:20px;border-radius:var(--stv-radius);background:var(--stv-surface);}",
-        ".stv-bars{display:flex;align-items:stretch;gap:7px;height:210px;padding:25px 0 0;}",
-        ".stv-bar-col{flex:1 1 0;display:flex;flex-direction:column;align-items:center;min-width:0;position:relative;}",
+        ".stv-bars{display:flex;align-items:stretch;justify-content:center;gap:7px;height:210px;padding:25px 0 0;}",
+        ".stv-bar-col{flex:1 1 0;max-width:84px;display:flex;flex-direction:column;align-items:center;min-width:0;position:relative;}",
         ".stv-bar-wrap{position:relative;flex:1 1 auto;width:100%;min-height:0;display:flex;align-items:flex-end;justify-content:center;}",
         ".stv-bar{width:64%;max-width:28px;background:linear-gradient(180deg,var(--stv-cyan),var(--stv-blue));border-radius:5px 5px 2px 2px;min-height:2px;}",
         ".stv-bars--years .stv-bar{background:linear-gradient(180deg,var(--stv-violet),var(--stv-purple));}",
@@ -3211,9 +3219,9 @@
         ".stv-disabled{padding:12px 16px;border:2px solid var(--stv-line);border-radius:8px;background:rgba(250,153,132,.12);color:#fac3b7;margin-bottom:18px;font-size:14px;line-height:1.5;}",
         ".stv-reset{display:inline-block;margin:4px 0 32px;padding:11px 16px;border-radius:var(--stv-radius);background:var(--stv-surface);font-size:13px;color:var(--stv-muted);}",
         "@media(min-width:1600px){.stv-card{padding:24px 26px;}.stv-card-val,.stv-big{font-size:36px;}.stv-genre-pct{font-size:42px;}.stv-bar-time,.stv-bar-label{font-size:12px;}.stv-actor-name{font-size:13px;min-height:37px;}.stv-actor-meta{font-size:12px;}}",
-        "@media(max-width:1100px){.stv-bottom{grid-template-columns:1fr 1fr;}.stv-panel-months{grid-column:1/-1;}.stv-card{padding:18px;}.stv-card-val,.stv-big{font-size:28px;}.stv-genre-name{font-size:21px;}}",
+        "@media(max-width:1100px){.stv-bottom{grid-template-columns:1fr 1fr;}.stv-panel-months--wide,.stv-panel-genres{grid-column:1/-1;}.stv-panel-months--wide~.stv-panel-genres{grid-column:auto;}.stv-panel-genres .stv-genres{display:grid;grid-template-columns:1fr 1fr;gap:14px 28px;}.stv-panel-months--wide~.stv-panel-genres .stv-genres{grid-template-columns:1fr;}.stv-card{padding:18px;}.stv-card-val,.stv-big{font-size:28px;}.stv-genre-name{font-size:21px;}}",
         "@media(max-width:720px){.stv-root{padding:20px 18px 36px;}.stv-title{font-size:25px;}.stv-cards{grid-template-columns:1fr 1fr;gap:12px;}.stv-card-genre{grid-column:1/-1;}.stv-genre-body{flex-direction:row;align-items:center;flex-wrap:wrap;gap:12px 20px;}.stv-genre-name{flex:1;}.stv-genre-pct{font-size:30px;}.stv-genre-context{width:100%;}.stv-watched-counts{gap:22px;}}",
-        "@media(max-width:520px){.stv-root{padding:18px 14px 30px;}.stv-heading{align-items:flex-start;flex-direction:column;gap:8px;margin-bottom:20px;}.stv-title{font-size:24px;}.stv-cards{grid-template-columns:1fr;}.stv-card-genre{grid-column:auto;}.stv-card{padding:18px;}.stv-card-val,.stv-big{font-size:30px;}.stv-bottom{grid-template-columns:1fr;gap:12px;}.stv-panel-months{grid-column:auto;}.stv-panel{padding:18px 16px;}.stv-bars{height:auto;padding:0;flex-direction:column;gap:10px;}.stv-bars .stv-bar-col{display:flex;flex-direction:row;padding:0 58px 0 35px;min-height:22px;flex:auto;}.stv-bars .stv-bar-label{position:absolute;left:0;width:29px;margin:0;text-align:left;}.stv-bars .stv-bar-wrap{height:8px;display:block;min-width:0;}.stv-bars .stv-bar{width:var(--stv-bar-size);height:8px!important;max-width:none;min-height:0;border-radius:4px;}.stv-bars .stv-bar-time{top:50%;bottom:auto;right:-58px;width:51px;transform:translateY(-50%);text-align:right;}.stv-actors{gap:4px;}.stv-actor{width:94px;min-width:94px;}.stv-actor-photo{width:62px;height:62px;}.stv-work,.stv-watched-row{gap:12px;padding:10px;}.stv-work-title,.stv-watched-title{font-size:15px;}}",
+        "@media(max-width:520px){.stv-root{padding:18px 14px 30px;}.stv-heading{align-items:flex-start;flex-direction:column;gap:8px;margin-bottom:20px;}.stv-title{font-size:24px;}.stv-cards{grid-template-columns:1fr;}.stv-card-genre{grid-column:auto;}.stv-card{padding:18px;}.stv-card-val,.stv-big{font-size:30px;}.stv-bottom{grid-template-columns:1fr;gap:12px;}.stv-bottom .stv-panel{grid-column:auto;}.stv-bottom .stv-panel-genres .stv-genres{grid-template-columns:1fr;}.stv-panel{padding:18px 16px;}.stv-bars{height:auto;padding:0;flex-direction:column;gap:10px;}.stv-bars .stv-bar-col{display:flex;flex-direction:row;padding:0 58px 0 35px;min-height:22px;flex:auto;max-width:none;}.stv-bars .stv-bar-label{position:absolute;left:0;width:29px;margin:0;text-align:left;}.stv-bars .stv-bar-wrap{height:8px;display:block;min-width:0;}.stv-bars .stv-bar{width:var(--stv-bar-size);height:8px!important;max-width:none;min-height:0;border-radius:4px;}.stv-bars .stv-bar-time{top:50%;bottom:auto;right:-58px;width:51px;transform:translateY(-50%);text-align:right;}.stv-actors{gap:4px;}.stv-actor{width:94px;min-width:94px;}.stv-actor-photo{width:62px;height:62px;}.stv-work,.stv-watched-row{gap:12px;padding:10px;}.stv-work-title,.stv-watched-title{font-size:15px;}}",
         "@media(prefers-reduced-motion:reduce){.stv-root *{transition:none!important;}}"
     ].join("\n");
 
@@ -3245,7 +3253,7 @@
             Menu.init();
             setTimeout(function () { Tracker.recoverSession(); }, 1200);
             setTimeout(function () { Tracker.recoverSession(); }, 4000);
-            console.log('Lampa stats v0.99.8 ready (Ukrainian, Russian and English interface)');
+            console.log('Lampa stats v0.99.9 ready (Ukrainian, Russian and English interface)');
         } catch (e) {
             console.error('stats init', e);
         }
